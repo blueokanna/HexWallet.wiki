@@ -1,74 +1,99 @@
-# 主机测试
+# Host testing
 
-固件的密码学在接触硬件之前必须先被证明正确。验证体系分三层。
+The firmware's crypto must be correct before it ever touches hardware. The
+verification rig has three layers.
 
-## 1. MSVC 主机自测套件
+## 1. MSVC host self-test suite
 
-`tests/host/build.ps1` 用 MSVC `cl.exe` 编译每个固件 `.cpp`，头文件使用
-**ESP32 Arduino core 自带的 mbedtls 头文件**（与设备构建完全一致），
-链接 `tests/host/mbedtls_host.c` 运行时 shim 后运行 `host_test.exe`。
+`tests/host/build.ps1` compiles every firmware `.cpp` with MSVC `cl.exe`
+against the **exact mbedtls headers bundled with the ESP32 Arduino core**
+(the same headers the device build uses), links them with the
+`tests/host/mbedtls_host.c` runtime shim, and runs `host_test.exe`.
 
 ```text
 powershell -ExecutionPolicy Bypass -File tests/host/build.ps1
 ```
 
-期望输出：
+Expected result:
 
 ```text
 extended-crypto=pass
 alt-addresses=pass
 ```
 
-`mbedtls_host.c` shim 实现了固件用到的 mbedtls 子集（SHA-256/512、HMAC、
-PBKDF2、64 位 limb 大数及 `mod_mpi`/`inv_mod`/`exp_mod`），目的是让 API
-面与设备一致，而无需真实设备。
+The `mbedtls_host.c` shim implements the small mbedtls subset the firmware
+uses (SHA-256/512, HMAC, PBKDF2, and a 64-bit-limb bignum with
+`mod_mpi`/`inv_mod`/`exp_mod`). It exists so the API surface matches the
+device without needing the device.
 
-### 注意事项
+### Gotchas
 
-- 重建前先结束并删除 `host_test.exe`（和 `diag.exe`），否则链接器报
-  "另一个程序正在使用此文件"，并可能运行**过期二进制**——它会在你面前
-  静默撒谎。过期二进制曾让我们"修复"一个并不存在的 bug。
-- 输出通过 `cmd /c "… > %TEMP%\file.txt 2>&1"` 读取；PowerShell 的
-  `2>nul` 会被误解析为设备重定向。
+- Kill and delete `host_test.exe` (and `diag.exe`) before rebuilding, or the
+  linker reports "another program is using this file" and you run a **stale
+  binary** that silently lies. A stale binary once made us "fix" a bug that
+  did not exist.
+- Read output through `cmd /c "… > %TEMP%\file.txt 2>&1"`; PowerShell `2>nul`
+  is misparsed as a device redirect.
 
-## 2. 独立 Python oracle
+## 2. Independent Python oracle
 
-`CryptoExtended.cpp`/`BlsG1.cpp` 的结果与纯 Python 实现（`sha256`/`hmac`
-+ 任意精度整数，无外部加密库）交叉校验：
+`CryptoExtended.cpp`/`BlsG1.cpp` results are cross-checked against a pure
+Python implementation (`sha256`/`hmac` + arbitrary-precision integers, no
+external crypto libs):
 
-- 官方 ERC-2333 Test Case 0（主私钥、Lamport 公钥、子私钥）；
-- `bls pk(sk=1)`；
-- Chia `v0` / `ones` / 16 字节种子地址及派生公钥。
+- official ERC-2333 Test Case 0 (master SK, Lamport PK, child SK);
+- `bls pk(sk=1)`;
+- Chia `v0` / `ones` / 16-byte-seed addresses and the derived public key.
 
-两边都与**官方**向量一致才是最终真相；当 C++ 与（首个有 bug 的）Python
-不一致时，C++ 是对的，Python 漏了 `IKM ‖ 0x00`、salt 循环、单次
-HKDF-Lamport 这几步。
+Both sides agreeing on the *official* vectors is the ground truth; when C++
+and the (buggy) first Python attempt disagreed, the C++ was right and the
+Python was missing the `IKM || 0x00` / salt-loop / single-HKDF-Lamport steps.
 
-## 3. 设备端编译检查
+## 3. Device-target compile check
 
-`tests/host/device_compile_check.ps1` 用 ESP32 **Xtensa g++**
-（`esp-x32` 工具链）配合精选的 ESP-IDF include 集合编译每个纯 C++ 固件
-源文件，在烧录前捕获 32 位专属假设。
+`tests/host/device_compile_check.ps1` compiles every pure-C++ firmware source
+with the ESP32 **Xtensa g++** (`esp-x32` toolchain) using a curated ESP-IDF
+include set, catching 32-bit-only assumptions before flashing.
 
 ```text
 powershell -ExecutionPolicy Bypass -File tests/host/device_compile_check.ps1
-# 期望：DEVICE COMPILE: all sources OK
+# expected: DEVICE COMPILE: all sources OK
 ```
 
-需要 `Arduino.h` + ESP-IDF（如 `WalletSecurity.cpp` → `esp_fill_random`）
-或 LVGL 配置的文件由 CI 的 `arduino-cli` 构建负责。Xtensa g++ 的
-`@file` 响应文件处理会弄坏带反斜杠的 `-I` 路径，所以 include 参数直接传递。
+Files that need `Arduino.h` + ESP-IDF (e.g. `WalletSecurity.cpp` →
+`esp_fill_random`) or LVGL config are owned by the CI `arduino-cli` build
+instead. The Xtensa g++ `@file` response-file handling mangles backslash `-I`
+paths, so the include flags are passed directly.
+
+## 4. Board port compile check (all board profiles)
+
+`tests/host/board_port_compile_check.ps1` compiles `WalletBoardPort.cpp` and
+`WalletUi.cpp` for **every supported board profile** (AMOLED, AMOLED Plus,
+T-Display S3, T-Deck Max, T-Echo Lite) against the Xtensa toolchain.
+`tests/host/mock/` shadows `Arduino.h`, `SPI.h`, `Wire.h` and `lvgl.h` with a
+small deterministic surface (and `soc/` with the ESP32-S3 register macros), so
+driver syntax and LVGL API usage are type-checked on the host without pulling
+in the full ESP-IDF graph.
+
+```text
+powershell -ExecutionPolicy Bypass -File tests/host/board_port_compile_check.ps1
+# expected: BOARD PORT COMPILE: all boards OK
+```
+
+Register names and the real Arduino/LVGL APIs are validated for real by the
+`arduino-cli` firmware build in CI; the mock exists to catch driver-level
+errors cheaply and deterministically.
 
 ## CI
 
-`.github/workflows/ci.yml`：
+`.github/workflows/ci.yml`:
 
-- **host-tests**（windows）：安装 `arduino-cli`，安装 `esp32:esp32@3.3.10`，
-  把 `HEXWALLET_ESP32_LIBS` 指向自带的 mbedtls 头文件，运行 `build.ps1`，
-  再运行 `device_compile_check.ps1`。
-- **firmware-build**（ubuntu）：完整 `arduino-cli compile --fqbn
-  esp32:esp32:esp32` 并带 LVGL 库。
+- **host-tests** (windows): installs `arduino-cli` 1.5.1 (versioned asset URL;
+  the bare `latest` alias 404s), installs `esp32:esp32@3.3.10`, points
+  `HEXWALLET_ESP32_LIBS` at the bundled mbedtls headers, runs `build.ps1`,
+  `device_compile_check.ps1`, then `board_port_compile_check.ps1`.
+- **firmware-build** (ubuntu): full `arduino-cli compile --fqbn
+  esp32:esp32:esp32s3` with LVGL 9.5.0.
 
-`build.ps1` / `build_diag.ps1` 读取 `HEXWALLET_ESP32_LIBS`
-（`esp32-libs` 工具的 `include\mbedtls` 目录），否则回退到本地
-Arduino15 默认路径。
+`build.ps1` / `build_diag.ps1` read `HEXWALLET_ESP32_LIBS` (the `esp32-libs`
+tool's `include\mbedtls` dir) and fall back to the local Arduino15 default.
