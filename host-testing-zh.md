@@ -33,8 +33,8 @@ PBKDF2、64 位 limb 大数及 `mod_mpi`/`inv_mod`/`exp_mod`），目的是让 A
 
 ## 2. 独立 Python oracle
 
-`CryptoExtended.cpp`/`BlsG1.cpp` 的结果与纯 Python 实现（`sha256`/`hmac`
-+ 任意精度整数，无外部加密库）交叉校验：
+`CryptoExtended.cpp`/`BlsG1.cpp` 的结果与纯 Python 实现（`sha256`/`hmac` +
+任意精度整数，无外部加密库）交叉校验：
 
 - 官方 ERC-2333 Test Case 0（主私钥、Lamport 公钥、子私钥）；
 - `bls pk(sk=1)`；
@@ -85,6 +85,29 @@ powershell -ExecutionPolicy Bypass -File tests/host/board_port_compile_check.ps1
 真实的 LVGL 实现单元（`lv_mem_core_builtin.c`）来验证 `lv_conf.h` 本身
 ——空的 `LV_MEM_POOL_INCLUDE` 曾在该文件内展开成裸 `#include` 并炸掉设备
 构建，而所有仅查头文件的检查都保持绿灯。
+
+## 5. 优化器差异检查（clang-cl）
+
+`tests/host/build_clang_ubsan.ps1` 用 **clang-cl**（VS 自带 LLVM）以相同
+源文件重新构建 `host_test_clang.exe` 并运行。不同优化器对 C/C++ **未定义
+行为**的处理不一致：MSVC 经常"侥幸"产出正确结果，而 clang 会暴露它。
+只要两份输出不一致，就说明代码里有 UB——哪怕 MSVC 全绿。
+
+```text
+powershell -ExecutionPolicy Bypass -File tests/host/build_clang_ubsan.ps1
+# 期望：extended-crypto=pass / alt-addresses=pass
+```
+
+历史教训：`mbedtls_host.c` 的 `sha512_finish` 曾用 `bits >> (120 - i*8)`
+编码 128 位长度——对 64 位计数器移位 ≥ 64 是 UB，clang 把长度高半填充成
+垃圾字节，导致 SHA-512 输出错误，进而让 Ed25519 TC1 公钥/签名与 SLIP-10
+派生在 CI 的 MSVC 上偶发失败（本地 MSVC 版本恰好掩码了移位量而通过）。
+修复：长度高半恒为零，只写低 8 字节（`len[i+8] = bits >> (56 - i*8)`）。
+同源问题：`Ed25519.cpp` 进位链对负数左移（`carry << 26`）也是 UB，改为
+`carry * (1 << 26)`。
+
+因此本工具是**加密代码的必检关卡**：任何涉及移位/符号/溢出敏感代码的
+改动，都应同时通过 MSVC 与 clang-cl 两份构建。
 
 ## CI
 
